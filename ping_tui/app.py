@@ -1,5 +1,6 @@
+import argparse
 import asyncio
-import sys
+from collections.abc import Sequence
 
 from textual.app import App, ComposeResult
 from textual.containers import Container, Horizontal, Vertical
@@ -280,6 +281,11 @@ class IntervalScreen(ModalScreen[int | None]):
 class PingTUI(App):
     """Main application for Ping-TUI."""
 
+    def __init__(self, hosts: Sequence[str] = (), interval: int = 1) -> None:
+        super().__init__()
+        self.initial_hosts = tuple(hosts)
+        self.initial_interval = interval
+
     BINDINGS = [
         ("a", "add_host", "Add host"),
         ("r", "remove_host", "Remove host"),
@@ -340,10 +346,10 @@ class PingTUI(App):
         self.host_status: dict[str, bool | None] = {}
         self.host_labels: dict[str, Label] = {}
         self.selected_hosts: set[str] = set()
-        self.ping_interval = 1
+        self.ping_interval = self.initial_interval
         self.monitoring_paused = False
         self._refresh_host_panel()
-        for host in sys.argv[1:]:
+        for host in self.initial_hosts:
             self._add_host(host)
 
     def _add_host(self, host: str) -> None:
@@ -460,9 +466,43 @@ class PingTUI(App):
         self.notify("Ctrl+P palette | A add | R remove | I interval | C clear selection | Space pause | Q quit")
 
 
-def main():
-    app = PingTUI()
-    app.run()
+def parse_args(args: Sequence[str] | None = None) -> argparse.Namespace:
+    """Parse and validate command-line arguments."""
+    parser = argparse.ArgumentParser(
+        prog="ping-tui",
+        description="Monitor ping latency to multiple hosts.",
+    )
+    parser.add_argument(
+        "--version",
+        action="version",
+        version="ping-tui 0.1.0",
+    )
+    parser.add_argument(
+        "-i",
+        "--interval",
+        type=int,
+        default=1,
+        metavar="SECONDS",
+        help="Seconds between pings (1-60, default: 1).",
+    )
+    parser.add_argument(
+        "hosts",
+        nargs="*",
+        metavar="HOST",
+        help="Hostname or IP address to monitor.",
+    )
+    parsed = parser.parse_args(args)
+    if not 1 <= parsed.interval <= 60:
+        parser.error("--interval must be between 1 and 60 seconds")
+    invalid_hosts = [host for host in parsed.hosts if not host.strip()]
+    if invalid_hosts:
+        parser.error("HOST arguments must not be empty")
+    return parsed
+
+
+def main() -> None:
+    options = parse_args()
+    PingTUI(options.hosts, options.interval).run()
 
 
 if __name__ == "__main__":

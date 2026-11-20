@@ -1,51 +1,463 @@
+import asyncio
+import sys
+
 from textual.app import App, ComposeResult
-from textual.widgets import Static, Footer, Button, Label
-from textual.containers import Horizontal
+from textual.containers import Container, Horizontal, Vertical
+from textual.screen import ModalScreen
+from rich.text import Text
+from textual.widgets import Footer, Input, Label, ListItem, ListView, Static
+
+from .models import PingResult
+from .ping import ping
 
 
-class MenuBar(Horizontal):
-    """Menu bar with proper spacing."""
+class AddHostScreen(ModalScreen[str | None]):
+    """Screen for entering a host name."""
 
     CSS = """
-    MenuBar {
-        background: $primary;
-        color: white;
-        height: 1;
-        padding: 0 1;
+    AddHostScreen {
+        align: center middle;
+    }
+
+    #dialog {
+        width: 50;
+        height: auto;
+        padding: 1 2;
+        background: $surface;
+        border: thick $primary;
+    }
+
+    #dialog Label {
+        margin-bottom: 1;
     }
     """
 
     def compose(self) -> ComposeResult:
-        yield Label("[b]File[/b]", id="file-label")
-        yield Label("[b]Exit[/b]", id="exit-label")
-        yield Label("[b]Help[/b]", id="help-label")
-        yield Label("[b]About[/b]", id="about-label")
+        with Container(id="dialog"):
+            yield Label("Add host")
+            yield Input(placeholder="Hostname or IP address", id="host-input")
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        host = event.value.strip()
+        self.dismiss(host or None)
+
+
+class RemoveHostScreen(ModalScreen[str | None]):
+    """Screen for selecting a host to remove."""
+
+    CSS = """
+    RemoveHostScreen {
+        align: center middle;
+    }
+
+    #dialog {
+        width: 50;
+        height: auto;
+        max-height: 80%;
+        padding: 1 2;
+        background: $surface;
+        border: thick $primary;
+    }
+
+    #dialog Label {
+        margin-bottom: 1;
+    }
+
+    #host-list {
+        height: auto;
+        max-height: 15;
+    }
+    """
+
+    def __init__(self, hosts: list[str]) -> None:
+        super().__init__()
+        self.hosts = hosts
+
+    def compose(self) -> ComposeResult:
+        with Container(id="dialog"):
+            yield Label("Remove host")
+            yield ListView(
+                *(ListItem(Label(host), id=f"host-{index}") for index, host in enumerate(self.hosts)),
+                id="host-list",
+            )
+
+    def on_list_view_selected(self, event: ListView.Selected) -> None:
+        item_id = event.item.id
+        if item_id is not None:
+            self.dismiss(self.hosts[int(item_id.removeprefix("host-"))])
+
+
+class ScatterPlot(Static):
+    """Responsive Unicode half-block scatter plot."""
+
+    DEFAULT_CSS = """
+    ScatterPlot {
+        width: 1fr;
+        height: 100%;
+        padding: 1;
+        border: round $primary;
+    }
+    """
+
+    COLORS = ("cyan", "green", "yellow", "magenta", "blue", "red")
+
+    def __init__(self) -> None:
+        super().__init__(id="scatter-plot")
+        self.results: dict[str, list[PingResult]] = {}
+        self.selected_hosts: set[str] = set()
+
+    def set_selected_hosts(self, hosts: set[str]) -> None:
+        self.selected_hosts = hosts.copy()
+        self.update(self._render_plot())
+
+    def add_result(self, host: str, result: PingResult) -> None:
+        history = self.results.setdefault(host, [])
+        history.append(result)
+
+        # Keep only the samples that can fit across the visible plot.
+        # The newest sample is retained at the left; the oldest falls out.
+        capacity = max(1, self.size.width - 8)
+        del history[:-capacity]
+        self.update(self._render_plot())
+
+    def remove_host(self, host: str) -> None:
+        self.results.pop(host, None)
+        self.update(self._render_plot())
+
+    def on_resize(self) -> None:
+        if self.size.width and self.size.height:
+            self.update(self._render_plot())
+
+    def _render_plot(self) -> Text:
+        # Use the widget dimensions so the plot fills the available area.
+        width = max(10, self.size.width - 8)
+        rows = max(4, self.size.height - 3)
+        height = rows
+        values = [
+            result.latency_ms
+            for history in self.results.values()
+            for result in history
+            if result.latency_ms is not None
+        ]
+        maximum = max(100.0, max(values, default=0.0) * 1.2)
+        lines: dict[tuple[int, int], tuple[str, str]] = {}
+        points: dict[tuple[int, int], str] = {}
+        dot_width = width * 2
+        dot_height = rows * 4
+        all_results = [
+            result
+            for history in self.results.values()
+            for result in history
+            if result.latency_ms is not None
+        ]
+        oldest = min((result.timestamp for result in all_results), default=None)
+        newest = max((result.timestamp for result in all_results), default=None)
+        time_span = (newest - oldest).total_seconds() if oldest and newest else 0.0
+
+        for host_index, (host, history) in enumerate(self.results.items()):
+            host_color = self.COLORS[host_index % len(self.COLORS)]
+            color = host_color if not self.selected_hosts or host in self.selected_hosts else "bright_black"
+            # Render newest samples on the left and older samples to the right.
+            plot_points: list[tuple[int, int]] = []
+            for result in history:
+                if result.latency_ms is None:
+                    continue
+                age = (newest - result.timestamp).total_seconds() if newest else 0.0
+                x = dot_width - 1 - (round(age * (dot_width - 1) / time_span) if time_span else 0)
+                y = dot_height - 1 - round((result.latency_ms / maximum) * (dot_height - 1))
+                plot_points.append((x, y))
+
+            for start, end in zip(plot_points, plot_points[1:]):
+                x0, y0 = start
+                x1, y1 = end
+                steps = max(abs(x1 - x0), abs(y1 - y0), 1)
+                for step in range(steps + 1):
+                    x = round(x0 + (x1 - x0) * step / steps)
+                    y = round(y0 + (y1 - y0) * step / steps)
+                    lines[(x, y)] = ("⠂", color)
+
+            for point in plot_points:
+                points[point] = color
+
+        braille_masks = {
+            (0, 0): 0x01, (0, 1): 0x02, (0, 2): 0x04,
+            (1, 0): 0x08, (1, 1): 0x10, (1, 2): 0x20,
+            (0, 3): 0x40, (1, 3): 0x80,
+        }
+        text = Text(f"Latency 0-{maximum:.0f} ms\n", style="bold")
+        for row in range(rows):
+            value = maximum * (rows - 1 - row) / max(1, rows - 1)
+            text.append(f"{value:5.0f} │")
+            for column in range(width):
+                mask = 0
+                color = None
+                for dot_y in range(4):
+                    for dot_x in range(2):
+                        point = (column * 2 + dot_x, row * 4 + dot_y)
+                        if point in points:
+                            mask |= braille_masks[(dot_x, dot_y)]
+                            color = points[point]
+                        elif point in lines:
+                            mask |= braille_masks[(dot_x, dot_y)]
+                            color = lines[point][1]
+                text.append(chr(0x2800 + mask) if mask else " ", style=color)
+            text.append("\n")
+
+        text.append("    0 └" + "─" * width + "\n")
+        self._append_time_axis(text, width)
+        return text
+
+    def _append_time_axis(self, text: Text, width: int) -> None:
+        """Render a small number of timestamp labels along the x-axis."""
+        history = [
+            result
+            for host_history in self.results.values()
+            for result in host_history
+            if result.latency_ms is not None
+        ]
+        history.sort(key=lambda result: result.timestamp)
+        timestamps = [result.timestamp for result in history]
+        if not timestamps:
+            text.append("       time / sample")
+            return
+
+        labels = [timestamp.strftime("%H:%M:%S") for timestamp in timestamps]
+        axis = [" " for _ in range(width)]
+        label_count = min(5, len(labels))
+        for label_index in range(label_count):
+            sample_index = round(label_index * (len(labels) - 1) / max(1, label_count - 1))
+            x = width - 1 - round(sample_index * (width - 1) / max(1, len(labels) - 1))
+            label = labels[sample_index]
+            start = max(0, min(width - len(label), x - len(label) // 2))
+            for offset, character in enumerate(label):
+                axis[start + offset] = character
+
+        text.append("       " + "".join(axis))
+
+
+class HostPanel(Vertical):
+    """Sidebar displaying configured hosts."""
+
+    def compose(self) -> ComposeResult:
+        yield Label("Hosts", id="hosts-title")
+        yield ListView(id="hosts-list")
+
+
+class IntervalScreen(ModalScreen[int | None]):
+    """Screen for configuring the ping interval."""
+
+    CSS = """
+    IntervalScreen {
+        align: center middle;
+    }
+
+    #dialog {
+        width: 50;
+        height: auto;
+        padding: 1 2;
+        background: $surface;
+        border: thick $primary;
+    }
+    """
+
+    def compose(self) -> ComposeResult:
+        with Container(id="dialog"):
+            yield Label("Ping interval (1-60 seconds)")
+            yield Input(placeholder="Seconds", id="interval-input")
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        try:
+            interval = int(event.value)
+        except ValueError:
+            self.notify("Enter a number from 1 to 60", severity="error")
+            return
+        if not 1 <= interval <= 60:
+            self.notify("Enter a number from 1 to 60", severity="error")
+            return
+        self.dismiss(interval)
 
 
 class PingTUI(App):
-    """Main App for Ping TUI."""
+    """Main application for Ping-TUI."""
+
+    BINDINGS = [
+        ("a", "add_host", "Add host"),
+        ("r", "remove_host", "Remove host"),
+        ("i", "configure_interval", "Set ping interval"),
+        ("c", "clear_selection", "Clear host selection"),
+        ("space", "toggle_pause", "Pause/resume"),
+        ("?", "show_help", "Help"),
+        ("q", "quit", "Quit"),
+    ]
 
     CSS = """
     Screen {
-        grid-rows: 1 auto 1fr auto;
+        layout: vertical;
     }
-    MenuBar {
-        background: $primary;
-        color: white;
-        height: 1;
+
+    #workspace {
+        height: 1fr;
+    }
+
+    #empty-state {
+        width: 1fr;
+        height: 100%;
+        content-align: center middle;
+    }
+
+    HostPanel {
+        width: 28;
+        height: 100%;
+        padding: 1;
+        border: round $primary;
+    }
+
+    #hosts-list .cyan { color: cyan; }
+    #hosts-list .green { color: green; }
+    #hosts-list .yellow { color: yellow; }
+    #hosts-list .magenta { color: magenta; }
+    #hosts-list .blue { color: blue; }
+    #hosts-list .red { color: red; }
+
+    #hosts-title {
+        text-style: bold;
+        margin-bottom: 1;
+    }
+
+    #hosts-list {
+        height: 1fr;
     }
     """
 
     def compose(self) -> ComposeResult:
-        yield MenuBar()
-        yield Static("Ping TUI - Projects will appear here", id="main-display")
-        yield Static("", id="content")
+        with Horizontal(id="workspace"):
+            yield Static("Add a host to begin", id="empty-state")
+            yield HostPanel()
         yield Footer()
 
-    def on_button_pressed(self, event: Button.Pressed) -> None:
-        btn = event.button.id
-        if btn == "exit":
-            self.exit()
+    def on_mount(self) -> None:
+        self.hosts: list[str] = []
+        self.host_status: dict[str, bool | None] = {}
+        self.host_labels: dict[str, Label] = {}
+        self.selected_hosts: set[str] = set()
+        self.ping_interval = 1
+        self.monitoring_paused = False
+        self._refresh_host_panel()
+        for host in sys.argv[1:]:
+            self._add_host(host)
+
+    def _add_host(self, host: str) -> None:
+        host = host.strip()
+        if not host or host in self.hosts:
+            return
+        self.hosts.append(host)
+        self.host_status[host] = None
+        self._refresh_host_panel()
+        self._initialize_scatter_plot()
+        self.run_worker(self._monitor_host(host), exclusive=False)
+
+    def action_add_host(self) -> None:
+        self.push_screen(AddHostScreen(), self._host_added)
+
+    def _host_added(self, host: str | None) -> None:
+        if host is not None and host not in self.hosts:
+            self._add_host(host)
+            self.notify(f"Added host: {host}")
+
+    def _initialize_scatter_plot(self) -> None:
+        if self.query("#scatter-plot"):
+            return
+
+        workspace = self.query_one("#workspace", Horizontal)
+        self.query_one("#empty-state", Static).remove()
+        host_panel = workspace.query_one(HostPanel)
+        workspace.mount(ScatterPlot(), before=host_panel)
+
+    def action_remove_host(self) -> None:
+        if not self.hosts:
+            self.notify("No hosts", severity="warning")
+            return
+        self.push_screen(RemoveHostScreen(self.hosts.copy()), self._host_removed)
+
+    def _host_removed(self, host: str | None) -> None:
+        if host is not None:
+            self.hosts.remove(host)
+            self.host_status.pop(host, None)
+            self.selected_hosts.discard(host)
+            if self.query("#scatter-plot"):
+                self.query_one("#scatter-plot", ScatterPlot).set_selected_hosts(self.selected_hosts)
+            if self.query("#scatter-plot"):
+                self.query_one("#scatter-plot", ScatterPlot).remove_host(host)
+            self._refresh_host_panel()
+            self.notify(f"Removed host: {host}")
+
+    def on_list_view_selected(self, event: ListView.Selected) -> None:
+        index = event.list_view.index
+        if index is None or not 0 <= index < len(self.hosts):
+            return
+        host = self.hosts[index]
+        if host in self.selected_hosts:
+            self.selected_hosts.remove(host)
+        else:
+            self.selected_hosts.add(host)
+        self._refresh_host_panel()
+        if self.query("#scatter-plot"):
+            self.query_one("#scatter-plot", ScatterPlot).set_selected_hosts(self.selected_hosts)
+
+    def _refresh_host_panel(self) -> None:
+        host_list = self.query_one("#hosts-list", ListView)
+        items = list(host_list.children)
+
+        if len(items) != len(self.hosts) or set(self.host_labels) != set(self.hosts):
+            host_list.clear()
+            self.host_labels.clear()
+            for index, host in enumerate(self.hosts):
+                color = ScatterPlot.COLORS[index % len(ScatterPlot.COLORS)]
+                label = Label("", markup=False)
+                self.host_labels[host] = label
+                host_list.mount(ListItem(label, classes=color))
+
+        for host in self.hosts:
+            status = self.host_status.get(host)
+            icon = "…" if status is None else "●" if status else "✕"
+            marker = "▶ " if host in self.selected_hosts else "  "
+            self.host_labels[host].update(f"{marker}{icon} {host}")
+
+    async def _monitor_host(self, host: str) -> None:
+        while host in self.hosts:
+            if self.monitoring_paused:
+                await asyncio.sleep(0.1)
+                continue
+            result = await ping(host)
+            if host not in self.hosts:
+                return
+            self.host_status[host] = result.latency_ms is not None
+            self.query_one("#scatter-plot", ScatterPlot).add_result(host, result)
+            self._refresh_host_panel()
+            await asyncio.sleep(self.ping_interval)
+
+    def action_configure_interval(self) -> None:
+        self.push_screen(IntervalScreen(), self._interval_changed)
+
+    def _interval_changed(self, interval: int | None) -> None:
+        if interval is not None:
+            self.ping_interval = interval
+            self.notify(f"Ping interval: {interval} seconds")
+
+    def action_clear_selection(self) -> None:
+        self.selected_hosts.clear()
+        self._refresh_host_panel()
+        if self.query("#scatter-plot"):
+            self.query_one("#scatter-plot", ScatterPlot).set_selected_hosts(self.selected_hosts)
+        self.notify("Host selection cleared")
+
+    def action_toggle_pause(self) -> None:
+        self.monitoring_paused = not self.monitoring_paused
+        state = "paused" if self.monitoring_paused else "resumed"
+        self.notify(f"Monitoring {state}")
+
+    def action_show_help(self) -> None:
+        self.notify("Ctrl+P palette | A add | R remove | I interval | C clear selection | Space pause | Q quit")
 
 
 def main():

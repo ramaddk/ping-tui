@@ -140,7 +140,7 @@ class ScatterPlot(Static):
             for result in history
             if result.latency_ms is not None
         ]
-        maximum = max(100.0, max(values, default=0.0) * 1.2)
+        maximum = self._axis_maximum(values)
         lines: dict[tuple[int, int], tuple[str, str]] = {}
         points: dict[tuple[int, int], str] = {}
         dot_width = width * 2
@@ -207,6 +207,19 @@ class ScatterPlot(Static):
         text.append("    0 └" + "─" * width + "\n")
         self._append_time_axis(text, width)
         return text
+
+    @staticmethod
+    def _axis_maximum(values: list[float | None]) -> float:
+        """Return a readable dynamic upper bound for the latency axis."""
+        maximum = max((value for value in values if value is not None), default=0.0)
+        target = maximum * 1.2
+        bounds = (10.0, 25.0, 50.0, 100.0, 250.0, 500.0, 1000.0)
+        for bound in bounds:
+            if target <= bound:
+                return bound
+
+        magnitude = 10 ** int(len(str(int(target))) - 1)
+        return float(((int(target) + magnitude - 1) // magnitude) * magnitude)
 
     def _append_time_axis(self, text: Text, width: int) -> None:
         """Render a small number of timestamp labels along the x-axis."""
@@ -332,6 +345,16 @@ class PingTUI(App):
 
     #hosts-list {
         height: 1fr;
+        background: transparent;
+    }
+
+    #hosts-list > ListItem {
+        background: transparent;
+    }
+
+    #hosts-list > ListItem:hover,
+    #hosts-list > ListItem.-highlight {
+        background: transparent;
     }
     """
 

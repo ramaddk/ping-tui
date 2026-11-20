@@ -8,6 +8,13 @@ def result(seconds: int, latency: float) -> PingResult:
     return PingResult(datetime(2026, 1, 1, 12, 0, 0) + timedelta(seconds=seconds), latency)
 
 
+def test_dynamic_axis_uses_readable_bounds() -> None:
+    assert ScatterPlot._axis_maximum([3.0, 7.0]) == 10.0
+    assert ScatterPlot._axis_maximum([20.0]) == 25.0
+    assert ScatterPlot._axis_maximum([80.0]) == 100.0
+    assert ScatterPlot._axis_maximum([900.0]) == 2000.0
+
+
 def test_plot_keeps_fifo_history(monkeypatch) -> None:
     plot = ScatterPlot()
     monkeypatch.setattr(plot, "update", lambda content: None)

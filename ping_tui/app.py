@@ -4,14 +4,58 @@ from collections.abc import Sequence
 from datetime import datetime
 
 from textual.app import App, ComposeResult
+from textual import events
+from textual.command import Hit, Provider
 from textual.worker import Worker
-from textual.containers import Container, Horizontal, Vertical
+from textual.containers import Container, Horizontal, Vertical, ScrollableContainer
+from textual.widgets import Footer, Input, Label, ListItem, ListView, Static
 from textual.screen import ModalScreen
 from rich.text import Text
-from textual.widgets import Footer, Input, Label, ListItem, ListView, Static
 
 from .models import PingResult
 from .ping import ping
+
+
+def record_ping_statistics(
+    statistics: dict[str, float | int], samples: list[float], latency_ms: float | None
+) -> None:
+    """Record one ping attempt and update cumulative statistics."""
+    statistics["total"] += 1
+    if latency_ms is None:
+        statistics["failed"] += 1
+    else:
+        samples.append(latency_ms)
+        del samples[:-100]
+        statistics["successful"] += 1
+        statistics["minimum"] = min(samples)
+        statistics["average"] = sum(samples) / len(samples)
+        statistics["maximum"] = max(samples)
+    statistics["loss"] = statistics["failed"] / statistics["total"] * 100
+
+
+class PingCommands(Provider):
+    """Expose application actions in the command palette."""
+
+    COMMANDS = (
+        ("Add host", "action_add_host", "Add a host to monitor"),
+        ("Remove host", "action_remove_host", "Remove a host"),
+        ("Set ping interval", "action_configure_interval", "Configure interval from 1 to 60 seconds"),
+        ("Clear host selection", "action_clear_selection", "Deselect all hosts"),
+        ("Show statistics", "action_show_statistics", "Show ping and packet-loss statistics"),
+        ("Pause/resume monitoring", "action_toggle_pause", "Pause or resume monitoring"),
+        ("Show help", "action_show_help", "Show keyboard shortcuts"),
+        ("Quit", "action_quit", "Exit Ping-TUI"),
+    )
+
+    async def search(self, query: str):
+        matcher = self.matcher(query)
+        for name, action, help_text in self.COMMANDS:
+            if (match := matcher.match(name)) > 0:
+                yield Hit(match, matcher.highlight(name), getattr(self.app, action), help=help_text)
+
+    async def discover(self):
+        for name, action, help_text in self.COMMANDS:
+            yield Hit(1.0, name, getattr(self.app, action), help=help_text)
 
 
 class AddHostScreen(ModalScreen[str | None]):
@@ -34,6 +78,11 @@ class AddHostScreen(ModalScreen[str | None]):
         margin-bottom: 1;
     }
     """
+
+    def on_key(self, event: events.Key) -> None:
+        if event.key == "escape":
+            self.dismiss(None)
+            event.stop()
 
     def compose(self) -> ComposeResult:
         with Container(id="dialog"):
@@ -76,6 +125,11 @@ class RemoveHostScreen(ModalScreen[str | None]):
         super().__init__()
         self.hosts = hosts
 
+    def on_key(self, event: events.Key) -> None:
+        if event.key == "escape":
+            self.dismiss(None)
+            event.stop()
+
     def compose(self) -> ComposeResult:
         with Container(id="dialog"):
             yield Label("Remove host")
@@ -88,6 +142,57 @@ class RemoveHostScreen(ModalScreen[str | None]):
         item_id = event.item.id
         if item_id is not None:
             self.dismiss(self.hosts[int(item_id.removeprefix("host-"))])
+
+
+class StatisticsScreen(ModalScreen[None]):
+    """Display cumulative ping statistics for all configured hosts."""
+
+    CSS = """
+    StatisticsScreen {
+        align: center middle;
+    }
+
+    #dialog {
+        width: 72;
+        height: 80%;
+        max-height: 80%;
+        padding: 1 2;
+        background: $surface;
+        border: thick $primary;
+    }
+
+    #statistics {
+        height: 1fr;
+        overflow-y: scroll;
+    }
+    """
+
+    def __init__(self, statistics: dict[str, dict[str, float | int]]) -> None:
+        super().__init__()
+        self.statistics = statistics
+
+    def on_key(self, event: events.Key) -> None:
+        if event.key == "escape":
+            self.dismiss(None)
+            event.stop()
+
+    def compose(self) -> ComposeResult:
+        lines = ["Host statistics", ""]
+        for host, values in self.statistics.items():
+            lines.extend(
+                [
+                    host,
+                    f"  Total: {values['total']}   Successful: {values['successful']}   Failed: {values['failed']}",
+                    f"  Loss: {values['loss']:.1f}%   Min: {values['minimum']:.1f} ms   Average: {values['average']:.1f} ms   Max: {values['maximum']:.1f} ms",
+                    "",
+                ]
+            )
+        if not self.statistics:
+            lines.append("No hosts configured")
+        with Container(id="dialog"):
+            with ScrollableContainer(id="statistics"):
+                yield Static("\n".join(lines))
+            yield Label("Press Escape to close")
 
 
 class ScatterPlot(Static):
@@ -306,6 +411,8 @@ class IntervalScreen(ModalScreen[int | None]):
 class PingTUI(App):
     """Main application for Ping-TUI."""
 
+    COMMANDS = {PingCommands}
+
     def __init__(self, hosts: Sequence[str] = (), interval: int = 1) -> None:
         super().__init__()
         self.initial_hosts = tuple(hosts)
@@ -316,6 +423,7 @@ class PingTUI(App):
         ("r", "remove_host", "Remove host"),
         ("i", "configure_interval", "Set ping interval"),
         ("c", "clear_selection", "Clear host selection"),
+        ("s", "show_statistics", "Show statistics"),
         ("space", "toggle_pause", "Pause/resume"),
         ("?", "show_help", "Help"),
         ("q", "quit", "Quit"),
@@ -385,6 +493,7 @@ class PingTUI(App):
         self.host_status: dict[str, bool | None] = {}
         self.host_latency: dict[str, float | None] = {}
         self.host_samples: dict[str, list[float]] = {}
+        self.host_statistics: dict[str, dict[str, float | int]] = {}
         self.host_labels: dict[str, Label] = {}
         self.host_workers: dict[str, Worker[None]] = {}
         self.selected_hosts: set[str] = set()
@@ -402,6 +511,15 @@ class PingTUI(App):
         self.host_status[host] = None
         self.host_latency[host] = None
         self.host_samples[host] = []
+        self.host_statistics[host] = {
+            "total": 0,
+            "successful": 0,
+            "failed": 0,
+            "minimum": 0.0,
+            "average": 0.0,
+            "maximum": 0.0,
+            "loss": 0.0,
+        }
         self._refresh_host_panel()
         self._initialize_scatter_plot()
         self.host_workers[host] = self.run_worker(
@@ -437,6 +555,7 @@ class PingTUI(App):
             self.host_status.pop(host, None)
             self.host_latency.pop(host, None)
             self.host_samples.pop(host, None)
+            self.host_statistics.pop(host, None)
             worker = self.host_workers.pop(host, None)
             if worker is not None:
                 worker.cancel()
@@ -501,10 +620,9 @@ class PingTUI(App):
                 return
             self.host_status[host] = result.latency_ms is not None
             self.host_latency[host] = result.latency_ms
-            if result.latency_ms is not None:
-                samples = self.host_samples.setdefault(host, [])
-                samples.append(result.latency_ms)
-                del samples[:-100]
+            statistics = self.host_statistics[host]
+            samples = self.host_samples.setdefault(host, [])
+            record_ping_statistics(statistics, samples, result.latency_ms)
             self.query_one("#scatter-plot", ScatterPlot).add_result(host, result)
             self._refresh_host_panel()
             await asyncio.sleep(self.ping_interval)
@@ -516,6 +634,9 @@ class PingTUI(App):
         if interval is not None:
             self.ping_interval = interval
             self.notify(f"Ping interval: {interval} seconds")
+
+    def action_show_statistics(self) -> None:
+        self.push_screen(StatisticsScreen(self.host_statistics.copy()))
 
     def action_clear_selection(self) -> None:
         self.selected_hosts.clear()

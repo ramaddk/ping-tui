@@ -13,3 +13,8 @@ ping-tui = "ping_tui.app:main"
 
 [tool.uv]
 package = true
+
+[dependency-groups]
+dev = [
+    "pytest>=9.2.0",
+]

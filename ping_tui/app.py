@@ -14,6 +14,7 @@ from rich.text import Text
 
 from .models import PingResult
 from .ping import ping
+from .history import append_result, clear_history, lifetime_graph, load_history
 
 
 def record_ping_statistics(
@@ -42,6 +43,7 @@ class PingCommands(Provider):
         ("Set ping interval", "action_configure_interval", "Configure interval from 1 to 60 seconds"),
         ("Clear host selection", "action_clear_selection", "Deselect all hosts"),
         ("Show statistics", "action_show_statistics", "Show ping and packet-loss statistics"),
+        ("Clear history", "action_clear_history", "Delete persistent ping history"),
         ("Pause/resume monitoring", "action_toggle_pause", "Pause or resume monitoring"),
         ("Show help", "action_show_help", "Show keyboard shortcuts"),
         ("Quit", "action_quit", "Exit Ping-TUI"),
@@ -167,9 +169,14 @@ class StatisticsScreen(ModalScreen[None]):
     }
     """
 
-    def __init__(self, statistics: dict[str, dict[str, float | int]]) -> None:
+    def __init__(
+        self,
+        statistics: dict[str, dict[str, float | int]],
+        history: dict[str, list[PingResult]],
+    ) -> None:
         super().__init__()
         self.statistics = statistics
+        self.history = history
 
     def on_key(self, event: events.Key) -> None:
         if event.key == "escape":
@@ -189,6 +196,8 @@ class StatisticsScreen(ModalScreen[None]):
             )
         if not self.statistics:
             lines.append("No hosts configured")
+        lines.extend(["", "Lifetime latency", ""])
+        lines.extend(lifetime_graph(self.history))
         with Container(id="dialog"):
             with ScrollableContainer(id="statistics"):
                 yield Static("\n".join(lines))
@@ -434,6 +443,13 @@ class PingTUI(App):
         layout: vertical;
     }
 
+    #pause-indicator {
+        height: 1;
+        color: yellow;
+        text-style: bold;
+        content-align: center middle;
+    }
+
     #workspace {
         height: 1fr;
     }
@@ -483,6 +499,7 @@ class PingTUI(App):
     """
 
     def compose(self) -> ComposeResult:
+        yield Label("", id="pause-indicator")
         with Horizontal(id="workspace"):
             yield Static("Add a host to begin", id="empty-state")
             yield HostPanel()
@@ -494,12 +511,14 @@ class PingTUI(App):
         self.host_latency: dict[str, float | None] = {}
         self.host_samples: dict[str, list[float]] = {}
         self.host_statistics: dict[str, dict[str, float | int]] = {}
+        self.lifetime_history: dict[str, list[PingResult]] = {}
         self.host_labels: dict[str, Label] = {}
         self.host_workers: dict[str, Worker[None]] = {}
         self.selected_hosts: set[str] = set()
         self.ping_interval = self.initial_interval
         self.monitoring_paused = False
         self._refresh_host_panel()
+        self.run_worker(self._load_lifetime_history(), exclusive=False)
         for host in self.initial_hosts:
             self._add_host(host)
 
@@ -623,6 +642,8 @@ class PingTUI(App):
             statistics = self.host_statistics[host]
             samples = self.host_samples.setdefault(host, [])
             record_ping_statistics(statistics, samples, result.latency_ms)
+            self.lifetime_history.setdefault(host, []).append(result)
+            await append_result(host, result)
             self.query_one("#scatter-plot", ScatterPlot).add_result(host, result)
             self._refresh_host_panel()
             await asyncio.sleep(self.ping_interval)
@@ -635,8 +656,14 @@ class PingTUI(App):
             self.ping_interval = interval
             self.notify(f"Ping interval: {interval} seconds")
 
+    async def _load_lifetime_history(self) -> None:
+        self.lifetime_history = await load_history()
+
     def action_show_statistics(self) -> None:
-        self.push_screen(StatisticsScreen(self.host_statistics.copy()))
+        hosts = set(self.hosts)
+        statistics = {host: values for host, values in self.host_statistics.items() if host in hosts}
+        history = {host: values for host, values in self.lifetime_history.items() if host in hosts}
+        self.push_screen(StatisticsScreen(statistics, history))
 
     def action_clear_selection(self) -> None:
         self.selected_hosts.clear()
@@ -649,6 +676,15 @@ class PingTUI(App):
         self.monitoring_paused = not self.monitoring_paused
         state = "paused" if self.monitoring_paused else "resumed"
         self.notify(f"Monitoring {state}")
+        self.query_one("#pause-indicator", Label).update("⏸ PAUSED" if self.monitoring_paused else "")
+
+    async def _clear_history(self) -> None:
+        await clear_history()
+        self.lifetime_history.clear()
+        self.notify("History cleared")
+
+    def action_clear_history(self) -> None:
+        self.run_worker(self._clear_history(), exclusive=False)
 
     def on_unmount(self) -> None:
         for worker in self.host_workers.values():

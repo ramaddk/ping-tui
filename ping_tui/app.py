@@ -1,8 +1,10 @@
 import argparse
 import asyncio
 from collections.abc import Sequence
+from datetime import datetime
 
 from textual.app import App, ComposeResult
+from textual.worker import Worker
 from textual.containers import Container, Horizontal, Vertical
 from textual.screen import ModalScreen
 from rich.text import Text
@@ -106,6 +108,14 @@ class ScatterPlot(Static):
         super().__init__(id="scatter-plot")
         self.results: dict[str, list[PingResult]] = {}
         self.selected_hosts: set[str] = set()
+        self.animation_interval = 0.05
+
+    def on_mount(self) -> None:
+        self.set_interval(self.animation_interval, self._animate)
+
+    def _animate(self) -> None:
+        if self.results:
+            self.update(self._render_plot())
 
     def set_selected_hosts(self, hosts: set[str]) -> None:
         self.selected_hosts = hosts.copy()
@@ -151,9 +161,10 @@ class ScatterPlot(Static):
             for result in history
             if result.latency_ms is not None
         ]
-        oldest = min((result.timestamp for result in all_results), default=None)
-        newest = max((result.timestamp for result in all_results), default=None)
-        time_span = (newest - oldest).total_seconds() if oldest and newest else 0.0
+        now = datetime.now()
+        capacity = max(1, width)
+        interval = self.app.ping_interval if self.is_attached else 1
+        time_span = max(60.0, interval * capacity)
 
         for host_index, (host, history) in enumerate(self.results.items()):
             host_color = self.COLORS[host_index % len(self.COLORS)]
@@ -163,8 +174,9 @@ class ScatterPlot(Static):
             for result in history:
                 if result.latency_ms is None:
                     continue
-                age = (newest - result.timestamp).total_seconds() if newest else 0.0
-                x = dot_width - 1 - (round(age * (dot_width - 1) / time_span) if time_span else 0)
+                age = max(0.0, (now - result.timestamp).total_seconds())
+                x = dot_width - 1 - round(age * (dot_width - 1) / time_span)
+                x = min(dot_width - 1, max(0, x))
                 y = dot_height - 1 - round((result.latency_ms / maximum) * (dot_height - 1))
                 plot_points.append((x, y))
 
@@ -352,9 +364,13 @@ class PingTUI(App):
         background: transparent;
     }
 
-    #hosts-list > ListItem:hover,
-    #hosts-list > ListItem.-highlight {
+    #hosts-list > ListItem:hover {
         background: transparent;
+    }
+
+    #hosts-list > ListItem.-highlight,
+    #hosts-list > ListItem.selected {
+        background: $boost;
     }
     """
 
@@ -367,7 +383,10 @@ class PingTUI(App):
     def on_mount(self) -> None:
         self.hosts: list[str] = []
         self.host_status: dict[str, bool | None] = {}
+        self.host_latency: dict[str, float | None] = {}
+        self.host_samples: dict[str, list[float]] = {}
         self.host_labels: dict[str, Label] = {}
+        self.host_workers: dict[str, Worker[None]] = {}
         self.selected_hosts: set[str] = set()
         self.ping_interval = self.initial_interval
         self.monitoring_paused = False
@@ -381,9 +400,13 @@ class PingTUI(App):
             return
         self.hosts.append(host)
         self.host_status[host] = None
+        self.host_latency[host] = None
+        self.host_samples[host] = []
         self._refresh_host_panel()
         self._initialize_scatter_plot()
-        self.run_worker(self._monitor_host(host), exclusive=False)
+        self.host_workers[host] = self.run_worker(
+            self._monitor_host(host), name=f"monitor-{len(self.host_workers)}", exclusive=False
+        )
 
     def action_add_host(self) -> None:
         self.push_screen(AddHostScreen(), self._host_added)
@@ -412,6 +435,11 @@ class PingTUI(App):
         if host is not None:
             self.hosts.remove(host)
             self.host_status.pop(host, None)
+            self.host_latency.pop(host, None)
+            self.host_samples.pop(host, None)
+            worker = self.host_workers.pop(host, None)
+            if worker is not None:
+                worker.cancel()
             self.selected_hosts.discard(host)
             if self.query("#scatter-plot"):
                 self.query_one("#scatter-plot", ScatterPlot).set_selected_hosts(self.selected_hosts)
@@ -442,15 +470,24 @@ class PingTUI(App):
             self.host_labels.clear()
             for index, host in enumerate(self.hosts):
                 color = ScatterPlot.COLORS[index % len(ScatterPlot.COLORS)]
-                label = Label("", markup=False)
+                label = Label("", markup=False, classes="host-row")
                 self.host_labels[host] = label
                 host_list.mount(ListItem(label, classes=color))
 
-        for host in self.hosts:
+        for index, host in enumerate(self.hosts):
             status = self.host_status.get(host)
             icon = "…" if status is None else "●" if status else "✕"
-            marker = "▶ " if host in self.selected_hosts else "  "
-            self.host_labels[host].update(f"{marker}{icon} {host}")
+            samples = self.host_samples.get(host, [])
+            average = sum(samples) / len(samples) if samples else None
+            latency_text = f" {average:.1f} ms avg" if average is not None else "timeout" if status is False else ""
+            row = list(host_list.children)[index]
+            if host in self.selected_hosts:
+                row.add_class("selected")
+            else:
+                row.remove_class("selected")
+            row_width = max(1, host_list.content_size.width)
+            left = f"  {icon} {host}"
+            self.host_labels[host].update(f"{left:<{max(1, row_width - len(latency_text))}}{latency_text}")
 
     async def _monitor_host(self, host: str) -> None:
         while host in self.hosts:
@@ -460,7 +497,14 @@ class PingTUI(App):
             result = await ping(host)
             if host not in self.hosts:
                 return
+            if host not in self.hosts:
+                return
             self.host_status[host] = result.latency_ms is not None
+            self.host_latency[host] = result.latency_ms
+            if result.latency_ms is not None:
+                samples = self.host_samples.setdefault(host, [])
+                samples.append(result.latency_ms)
+                del samples[:-100]
             self.query_one("#scatter-plot", ScatterPlot).add_result(host, result)
             self._refresh_host_panel()
             await asyncio.sleep(self.ping_interval)
@@ -484,6 +528,11 @@ class PingTUI(App):
         self.monitoring_paused = not self.monitoring_paused
         state = "paused" if self.monitoring_paused else "resumed"
         self.notify(f"Monitoring {state}")
+
+    def on_unmount(self) -> None:
+        for worker in self.host_workers.values():
+            worker.cancel()
+        self.host_workers.clear()
 
     def action_show_help(self) -> None:
         self.notify("Ctrl+P palette | A add | R remove | I interval | C clear selection | Space pause | Q quit")

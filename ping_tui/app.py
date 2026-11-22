@@ -1,20 +1,20 @@
 import argparse
 import asyncio
 from collections.abc import Sequence
-from datetime import datetime
+from datetime import datetime, timedelta
 
 from textual.app import App, ComposeResult
 from textual import events
 from textual.command import Hit, Provider
 from textual.worker import Worker
 from textual.containers import Container, Horizontal, Vertical, ScrollableContainer
-from textual.widgets import Footer, Input, Label, ListItem, ListView, Static
+from textual.widgets import Button, Footer, Input, Label, ListItem, ListView, Static
 from textual.screen import ModalScreen
 from rich.text import Text
 
 from .models import PingResult
 from .ping import ping
-from .history import append_result, clear_history, lifetime_graph, load_history
+from .history import append_result, clear_history, lifetime_graph, load_history, summarize_results
 
 
 def record_ping_statistics(
@@ -177,15 +177,29 @@ class StatisticsScreen(ModalScreen[None]):
         super().__init__()
         self.statistics = statistics
         self.history = history
+        self.range_name = "session"
 
     def on_key(self, event: events.Key) -> None:
         if event.key == "escape":
             self.dismiss(None)
             event.stop()
 
-    def compose(self) -> ComposeResult:
-        lines = ["Host statistics", ""]
-        for host, values in self.statistics.items():
+    def _range_history(self) -> dict[str, list[PingResult]]:
+        if self.range_name == "lifetime":
+            return self.history
+        age = {"24 hours": timedelta(hours=24), "7 days": timedelta(days=7)}.get(self.range_name)
+        if age is None:
+            return {host: results for host, results in self.history.items() if host in self.statistics}
+        cutoff = datetime.now() - age
+        return {host: [result for result in results if result.timestamp >= cutoff] for host, results in self.history.items()}
+
+    def _render_statistics(self) -> str:
+        history = self._range_history()
+        lines = [f"Statistics — {self.range_name}", ""]
+        current = {host: summarize_results(results) for host, results in history.items() if host in self.statistics}
+        total = summarize_results([result for results in history.values() for result in results])
+        lines.extend(["All hosts", f"  Total: {total['total']}   Successful: {total['successful']}   Failed: {total['failed']}", f"  Loss: {total['loss']:.1f}%   Min: {total['minimum']:.1f} ms   Average: {total['average']:.1f} ms   Max: {total['maximum']:.1f} ms", ""])
+        for host, values in current.items():
             lines.extend(
                 [
                     host,
@@ -194,14 +208,24 @@ class StatisticsScreen(ModalScreen[None]):
                     "",
                 ]
             )
-        if not self.statistics:
+        if not current:
             lines.append("No hosts configured")
         lines.extend(["", "Lifetime latency", ""])
         lines.extend(lifetime_graph(self.history))
+        return "\n".join(lines)
+
+    def compose(self) -> ComposeResult:
         with Container(id="dialog"):
+            with Horizontal(id="range-buttons"):
+                for name in ("session", "24 hours", "7 days", "lifetime"):
+                    yield Button(name.title(), id=f"range-{name.replace(' ', '-')}")
             with ScrollableContainer(id="statistics"):
-                yield Static("\n".join(lines))
+                yield Static(self._render_statistics())
             yield Label("Press Escape to close")
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        self.range_name = event.button.id.removeprefix("range-").replace("-", " ")
+        self.query_one("#statistics", ScrollableContainer).query_one(Static).update(self._render_statistics())
 
 
 class ScatterPlot(Static):
@@ -267,6 +291,7 @@ class ScatterPlot(Static):
         maximum = self._axis_maximum(values)
         lines: dict[tuple[int, int], tuple[str, str]] = {}
         points: dict[tuple[int, int], str] = {}
+        failed_points: dict[tuple[int, int], str] = {}
         dot_width = width * 2
         dot_height = rows * 4
         all_results = [
@@ -286,11 +311,13 @@ class ScatterPlot(Static):
             # Render newest samples on the left and older samples to the right.
             plot_points: list[tuple[int, int]] = []
             for result in history:
-                if result.latency_ms is None:
-                    continue
                 age = max(0.0, (now - result.timestamp).total_seconds())
                 x = dot_width - 1 - round(age * (dot_width - 1) / time_span)
                 x = min(dot_width - 1, max(0, x))
+                if result.latency_ms is None:
+                    failed_points[(x, dot_height - 1)] = "bright_black"
+                    plot_points.clear()
+                    continue
                 y = dot_height - 1 - round((result.latency_ms / maximum) * (dot_height - 1))
                 plot_points.append((x, y))
 
@@ -327,6 +354,9 @@ class ScatterPlot(Static):
                         elif point in lines:
                             mask |= braille_masks[(dot_x, dot_y)]
                             color = lines[point][1]
+                        elif point in failed_points:
+                            mask |= braille_masks[(dot_x, dot_y)]
+                            color = failed_points[point]
                 text.append(chr(0x2800 + mask) if mask else " ", style=color)
             text.append("\n")
 
@@ -353,7 +383,11 @@ class ScatterPlot(Static):
             result
             for host_history in self.results.values()
             for result in host_history
-            if result.latency_ms is not None
+        ]
+        history = [
+            result
+            for host_history in self.results.values()
+            for result in host_history
         ]
         history.sort(key=lambda result: result.timestamp)
         timestamps = [result.timestamp for result in history]

@@ -21,6 +21,26 @@ def _retain_history(history: dict[str, list[PingResult]]) -> dict[str, list[Ping
     }
 
 
+def summarize_results(results: list[PingResult]) -> dict[str, float | int]:
+    """Summarize ping results for a time range."""
+    successful = [result.latency_ms for result in results if result.latency_ms is not None]
+    failed = len(results) - len(successful)
+    return {
+        "total": len(results),
+        "successful": len(successful),
+        "failed": failed,
+        "minimum": min(successful, default=0.0),
+        "average": sum(successful) / len(successful) if successful else 0.0,
+        "maximum": max(successful, default=0.0),
+        "loss": failed / len(results) * 100 if results else 0.0,
+    }
+
+
+def summarize_history(history: dict[str, list[PingResult]]) -> dict[str, float | int]:
+    """Summarize results across all hosts."""
+    return summarize_results([result for results in history.values() for result in results])
+
+
 def lifetime_graph(history: dict[str, list[PingResult]], width: int = 40) -> list[str]:
     """Create compact sparkline rows from lifetime successful samples."""
     bars = "▁▂▃▄▅▆▇█"

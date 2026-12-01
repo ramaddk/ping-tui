@@ -95,7 +95,3 @@ The tests cover:
 ### Statistics
 
 ![Statistics view](docs/screenshots/statistics.png)
-
-### Statistics overview
-
-![Statistics overview](docs/screenshots/statistics2.png)

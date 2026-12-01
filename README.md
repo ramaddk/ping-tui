@@ -81,3 +81,21 @@ The tests cover:
 - FIFO plot history
 - Multiple host selection
 - Host history removal
+
+## Screenshots
+
+### Monitoring
+
+![Monitoring view](docs/screenshots/monitoring.png)
+
+### Add host
+
+![Add host dialog](docs/screenshots/add-host.png)
+
+### Statistics
+
+![Statistics view](docs/screenshots/statistics.png)
+
+### Statistics overview
+
+![Statistics overview](docs/screenshots/statistics2.png)

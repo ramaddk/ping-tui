@@ -11,3 +11,6 @@ wheels/
 
 # Local agent instructions
 AGENTS.md
+
+# Just misc files
+.DS_Store

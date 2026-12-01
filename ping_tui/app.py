@@ -4,16 +4,17 @@ from collections.abc import Sequence
 from datetime import datetime, timedelta
 
 from textual.app import App, ComposeResult
+from textual.reactive import reactive
 from textual import events
 from textual.command import Hit, Provider
 from textual.worker import Worker
 from textual.containers import Container, Horizontal, Vertical, ScrollableContainer
-from textual.widgets import Button, Footer, Input, Label, ListItem, ListView, Static
+from textual.widgets import Button, Checkbox, Footer, Input, Label, ListItem, ListView, Static
 from textual.screen import ModalScreen
 from rich.text import Text
 
 from .models import PingResult
-from .ping import ping
+from .ping import ping, resolve_hop, trace_route
 from .history import append_result, clear_history, lifetime_graph, load_history, summarize_results
 
 
@@ -39,6 +40,7 @@ class PingCommands(Provider):
 
     COMMANDS = (
         ("Add host", "action_add_host", "Add a host to monitor"),
+        ("Add tracetoute", "action_add_tracetoute", "Discover and add traceroute hops"),
         ("Remove host", "action_remove_host", "Remove a host"),
         ("Set ping interval", "action_configure_interval", "Configure interval from 1 to 60 seconds"),
         ("Clear host selection", "action_clear_selection", "Deselect all hosts"),
@@ -94,6 +96,144 @@ class AddHostScreen(ModalScreen[str | None]):
     def on_input_submitted(self, event: Input.Submitted) -> None:
         host = event.value.strip()
         self.dismiss(host or None)
+
+
+class TraceSlider(Static):
+    """Small keyboard- and mouse-driven integer slider."""
+
+    value = reactive(1)
+
+    def __init__(
+        self,
+        minimum: int,
+        maximum: int,
+        value: int,
+        label_id: str,
+        prefix: str,
+        **kwargs: object,
+    ) -> None:
+        super().__init__(markup=False, **kwargs)
+        self.minimum = minimum
+        self.maximum = maximum
+        self.value = value
+        self.label_id = label_id
+        self.prefix = prefix
+
+    def on_mount(self) -> None:
+        self._refresh()
+
+    def watch_value(self, value: int) -> None:
+        self._refresh()
+        if self.is_attached:
+            self.parent.query_one(f"#{self.label_id}", Label).update(f"{self.prefix}: {value}{' s' if self.prefix == 'Timeout' else ''}")
+
+    def _refresh(self) -> None:
+        width = max(10, self.content_size.width)
+        position = round((self.value - self.minimum) / (self.maximum - self.minimum) * (width - 1))
+        self.update("━" * position + "█" + "─" * (width - position - 1))
+
+    def _set_from_x(self, x: int) -> None:
+        width = max(1, self.content_size.width - 1)
+        value = self.minimum + round((self.maximum - self.minimum) * max(0, min(x, width)) / width)
+        self.value = max(self.minimum, min(self.maximum, value))
+
+    def on_click(self, event: events.Click) -> None:
+        self._set_from_x(event.x)
+        event.stop()
+
+    def on_key(self, event: events.Key) -> None:
+        if event.key in {"left", "down"}:
+            self.value = max(self.minimum, self.value - 1)
+        elif event.key in {"right", "up"}:
+            self.value = min(self.maximum, self.value + 1)
+
+
+class TraceRouteScreen(ModalScreen[list[str] | None]):
+    """Discover, resolve, and select traceroute hops for monitoring."""
+
+    CSS = """
+    TraceRouteScreen { align: center middle; }
+    #traceroute-dialog {
+        width: 70;
+        height: 80%;
+        padding: 1 2;
+        background: $surface;
+        border: thick $primary;
+    }
+    #trace-scroll { height: 1fr; overflow-y: auto; }
+    #hop-list { height: auto; min-height: 3; margin-top: 1; margin-bottom: 1; }
+    #trace-status { height: auto; }
+    .trace-setting { height: 3; }
+    .trace-setting Label { width: 18; }
+    .trace-setting TraceSlider { width: 1fr; }
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.hops: list[str] = []
+        self.hop_labels: list[str] = []
+
+    def on_key(self, event: events.Key) -> None:
+        if event.key == "escape":
+            self.dismiss(None)
+            event.stop()
+
+    def compose(self) -> ComposeResult:
+        with Container(id="traceroute-dialog"):
+            with ScrollableContainer(id="trace-scroll"):
+                yield Input(placeholder="Endpoint", id="endpoint-input")
+                with Horizontal(classes="trace-setting"):
+                    yield Label("Max hops: 12", id="max-hops-label")
+                    yield TraceSlider(1, 30, 12, "max-hops-label", "Max hops", id="max-hops")
+                with Horizontal(classes="trace-setting"):
+                    yield Label("Timeout: 20 s", id="timeout-label")
+                    yield TraceSlider(5, 60, 20, "timeout-label", "Timeout", id="trace-timeout")
+                yield Label("Enter an endpoint to discover its route", id="trace-status")
+                yield ListView(id="hop-list")
+                yield Button("Add all", id="add-all", variant="primary", disabled=True)
+
+    def on_input_submitted(self, event: Input.Submitted) -> None:
+        endpoint = event.value.strip()
+        if endpoint:
+            max_hops = self.query_one("#max-hops", TraceSlider).value
+            timeout = self.query_one("#trace-timeout", TraceSlider).value
+            self.run_worker(self._discover(endpoint, max_hops, timeout), exclusive=True)
+
+    async def _discover(self, endpoint: str, max_hops: int, timeout: int) -> None:
+        status = self.query_one("#trace-status", Label)
+        status.update(f"Tracing {endpoint}…")
+        self.query_one("#add-all", Button).disabled = True
+        try:
+            addresses = await trace_route(endpoint, max_hops=max_hops, timeout=timeout)
+            resolved, results = await asyncio.gather(
+                asyncio.gather(*(resolve_hop(hop) for hop in addresses)),
+                asyncio.gather(*(ping(hop) for hop in addresses)),
+            )
+        except (OSError, ValueError) as error:
+            status.update(f"Traceroute failed: {error}")
+            return
+        self.hops = list(dict.fromkeys(addresses))
+        result_by_hop = dict(zip(addresses, results))
+        self.hop_labels = [
+            f"{resolved[addresses.index(hop)]} — "
+            f"{result_by_hop[hop].latency_ms:.1f} ms" if result_by_hop[hop].latency_ms is not None
+            else f"{resolved[addresses.index(hop)]} — timeout"
+            for hop in self.hops
+        ]
+        hop_list = self.query_one("#hop-list", ListView)
+        await hop_list.clear()
+        await hop_list.mount(*(ListItem(Checkbox(label, value=True), id=f"hop-{index}") for index, label in enumerate(self.hop_labels)))
+        status.update(f"Discovered {len(self.hops)} hop(s)")
+        self.query_one("#add-all", Button).disabled = not self.hops
+
+    def on_button_pressed(self, event: Button.Pressed) -> None:
+        if event.button.id == "add-all":
+            selected = [
+                hop
+                for index, hop in enumerate(self.hops)
+                if self.query_one(f"#hop-{index} Checkbox", Checkbox).value
+            ]
+            self.dismiss(selected)
 
 
 class RemoveHostScreen(ModalScreen[str | None]):
@@ -581,6 +721,15 @@ class PingTUI(App):
 
     def action_add_host(self) -> None:
         self.push_screen(AddHostScreen(), self._host_added)
+
+    def action_add_tracetoute(self) -> None:
+        self.push_screen(TraceRouteScreen(), self._tracetoute_added)
+
+    def _tracetoute_added(self, hops: list[str] | None) -> None:
+        for hop in hops or []:
+            self._add_host(hop)
+        if hops:
+            self.notify(f"Added {len(hops)} traceroute hop(s)")
 
     def _host_added(self, host: str | None) -> None:
         if host is not None and host not in self.hosts:
